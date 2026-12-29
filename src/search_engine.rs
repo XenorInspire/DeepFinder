@@ -40,7 +40,12 @@ enum DuplicateKey<'a> {
 /// The result of the search engine scheduler, DeepFinderError otherwise.
 ///
 pub fn search_engine_scheduler(config: &FindingConfig) -> Result<(), DeepFinderError> {
-    let file_paths: Vec<String> = search_files(&config.search_path, config.include_hidden_files).map_err(DeepFinderError::SystemError)?;
+    let file_paths: Vec<String> = search_files(
+        &config.search_path,
+        config.include_hidden_files,
+        config.follow_symlinks,
+    )
+    .map_err(DeepFinderError::SystemError)?;
     let mut virtual_files: Vec<VirtualFile> = build_virtual_files(&file_paths);
     
     if let Some(hash_algorithms) = &config.hash {
@@ -57,57 +62,73 @@ pub fn search_engine_scheduler(config: &FindingConfig) -> Result<(), DeepFinderE
 
 /// This function is responsible for searching files in a directory.
 ///
+/// The directory tree is walked iteratively with an explicit queue, so neither symlink
+/// loops (e.g. `ln -s . loop`) nor extremely deep trees can overflow the stack.
+/// By default, symlinks pointing to directories are never followed. When
+/// `follow_symlinks_depth` is `Some(max)` (the `--follow-symlinks` argument),
+/// symlinked directories are followed, but no deeper than `max` symlink traversals.
+///
 /// # Arguments
 ///
 /// * `dir` - A string slice that holds the directory to search.
 /// * `include_hidden_files` - A boolean that indicates if hidden files should be included in the search or not.
+/// * `follow_symlinks_depth` - An optional maximum number of symlink traversals allowed when descending
+///   into symlinked directories (`None` by default, meaning symlinks are never followed).
 ///
 /// # Returns
 ///
 /// A vector of strings with the files found in the directory, SystemError otherwise.
 ///
-pub fn search_files(dir: &str, include_hidden_files: bool) -> Result<Vec<String>, SystemError> {
-    let mut paths: Vec<_> = fs::read_dir(dir)
-        .map_err(|e| SystemError::UnableToReadDir(e.to_string()))?
-        .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|path| {
-            if !include_hidden_files
-                && let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    return !name.starts_with('.');
-                }
-            true
-        })
-        .collect();
+pub fn search_files(dir: &str, include_hidden_files: bool, follow_symlinks_depth: Option<usize>) -> Result<Vec<String>, SystemError> {
     let mut files: Vec<String> = Vec::new();
-    let mut index: usize = paths.len();
+    // Explicit queue of (path, symlink depth). push_front keeps a deterministic
+    // depth-first traversal, close to the former recursive implementation.
+    let mut queue: std::collections::VecDeque<(std::path::PathBuf, usize)> =
+        std::collections::VecDeque::new();
+    queue.push_back((std::path::PathBuf::from(dir), 0));
 
-    paths.sort_by(|a, b| {
-        let aname: &str = a.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let bname: &str = b.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        aname.cmp(bname)
-    });
+    while let Some((path, symlink_depth)) = queue.pop_front() {
+        let read_dir =
+            fs::read_dir(&path).map_err(|e| SystemError::UnableToReadDir(e.to_string()))?;
 
-    for path in &paths {
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-        index -= 1;
+        // Sort entries by name to keep a deterministic traversal order.
+        let mut entries: Vec<_> = read_dir.filter_map(|entry| entry.ok()).collect();
+        entries.sort_by_key(|entry| entry.file_name());
 
-        if index == 0 {
-            if path.is_dir() {
-                files.extend(search_files(&format!("{dir}/{name}"), include_hidden_files)?);
+        for entry in entries {
+            // `file_type()` does NOT follow symlinks, which is what makes
+            // symlink loops (e.g. `ln -s . loop`) harmless.
+            let Ok(file_type) = entry.file_type() else { continue };
+            let name = entry.file_name();
+            if !include_hidden_files && name.to_str().is_some_and(|n| n.starts_with('.')) {
+                continue;
             }
-        } else if path.is_dir() {
-            files.extend(search_files(&format!("{dir}/{name}"), include_hidden_files)?);
+
+            let entry_path = entry.path();
+            if file_type.is_symlink() {
+                // Symlinked directories are only followed when the user opted in,
+                // and the traversal is bounded by the requested depth.
+                let is_followable_dir: bool = follow_symlinks_depth.is_some_and(|max| symlink_depth < max)
+                    && entry_path.is_dir();
+                if is_followable_dir {
+                    queue.push_front((entry_path, symlink_depth + 1));
+                } else if entry_path.is_file() {
+                    // Symlinks pointing to files are always counted as files (this matches
+                    // the former `path.is_file()` behavior and cannot cause infinite recursion).
+                    if let Some(p) = entry_path.to_str() {
+                        files.push(p.to_string());
+                    }
+                }
+            } else if file_type.is_dir() {
+                // Real directory: iterative descent, no stack risk, no depth limit.
+                queue.push_front((entry_path, symlink_depth));
+            } else if file_type.is_file()
+                && let Some(p) = entry_path.to_str()
+            {
+                files.push(p.to_string());
+            }
         }
     }
-
-    // Add the files to the vector.
-    files.extend(paths.iter().filter_map(|p| {
-        if p.is_file() {
-            p.to_str().map(ToString::to_string)
-        } else {
-            None
-        }
-    }));
 
     Ok(files)
 }
@@ -230,6 +251,122 @@ mod tests {
     use std::collections::HashMap;
     use crate::cli::CliOutput;
 
+    /// Creates a unique temporary directory for a test.
+    fn make_temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "deepfinder_test_{tag}_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("unable to create temp directory");
+        dir
+    }
+
+    #[test]
+    fn test_search_files_ignores_symlink_loops_by_default() {
+        let root = make_temp_dir("loop");
+
+        // A regular file that must be found.
+        fs::write(root.join("file.txt"), b"content").expect("unable to write file");
+
+        #[cfg(target_family = "unix")]
+        std::os::unix::fs::symlink(".", root.join("loop")).expect("unable to create symlink");
+        #[cfg(target_family = "windows")]
+        let _ = std::os::windows::fs::symlink_dir(".", root.join("loop"));
+
+        // By default (None), the symlink loop must be ignored: the search terminates
+        // and finds exactly the single regular file.
+        let files = search_files(root.to_str().unwrap(), false, None).expect("search failed");
+        assert_eq!(files.len(), 1);
+        assert!(files[0].ends_with("file.txt"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_search_files_follows_symlinked_dirs_up_to_max_depth() {
+        let root = make_temp_dir("follow");
+
+        // root/link -> root/deep/file.txt
+        fs::create_dir_all(root.join("deep")).expect("unable to create deep dir");
+        fs::write(root.join("deep").join("file.txt"), b"content").expect("unable to write file");
+
+        #[cfg(target_family = "unix")]
+        std::os::unix::fs::symlink("deep", root.join("link")).expect("unable to create symlink");
+        #[cfg(target_family = "windows")]
+        let _ = std::os::windows::fs::symlink_dir("deep", root.join("link"));
+
+        // Depth 0: the symlink is not followed, only the real file is found.
+        let files = search_files(root.to_str().unwrap(), false, Some(0)).expect("search failed");
+        assert_eq!(files.len(), 1);
+
+        // Depth 1: the symlinked directory is followed once, the file is found twice
+        // (once through the real path, once through the symlinked path).
+        let files = search_files(root.to_str().unwrap(), false, Some(1)).expect("search failed");
+        assert_eq!(files.len(), 2);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_search_files_bounded_depth_with_symlink_loop() {
+        let root = make_temp_dir("bounded");
+        fs::write(root.join("file.txt"), b"content").expect("unable to write file");
+
+        #[cfg(target_family = "unix")]
+        std::os::unix::fs::symlink(".", root.join("loop")).expect("unable to create symlink");
+        #[cfg(target_family = "windows")]
+        let _ = std::os::windows::fs::symlink_dir(".", root.join("loop"));
+
+        // Even with follow-symlinks enabled, a loop cannot recurse infinitely:
+        // the traversal is bounded by max depth and must terminate.
+        let files = search_files(root.to_str().unwrap(), false, Some(100)).expect("search failed");
+
+        // The loop is traversed a bounded number of times (a handful, never infinitely),
+        // so file.txt is found at least twice (real path + symlink) but stays bounded.
+        assert!(files.len() >= 2);
+        assert!(files.len() <= 200);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_search_files_counts_symlink_to_file() {
+        let root = make_temp_dir("filelink");
+        fs::write(root.join("file.txt"), b"content").expect("unable to write file");
+
+        #[cfg(target_family = "unix")]
+        std::os::unix::fs::symlink("file.txt", root.join("filelink.txt")).expect("unable to create symlink");
+        #[cfg(target_family = "windows")]
+        let _ = std::os::windows::fs::symlink_file("file.txt", root.join("filelink.txt"));
+
+        // A symlink pointing to a file is always counted as a file, even by default.
+        let files = search_files(root.to_str().unwrap(), false, None).expect("search failed");
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().any(|f| f.ends_with("file.txt")));
+        assert!(files.iter().any(|f| f.ends_with("filelink.txt")));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_search_files_deep_real_tree_no_stack_overflow() {
+        let root = make_temp_dir("deeptree");
+
+        // Build a real tree 200 levels deep: the iterative walk must not overflow the stack.
+        let mut current = root.clone();
+        for i in 0..200 {
+            current = current.join(format!("d{i}"));
+            fs::create_dir_all(&current).expect("unable to create deep dir");
+        }
+        fs::write(current.join("file.txt"), b"content").expect("unable to write file");
+
+        let files = search_files(root.to_str().unwrap(), false, None).expect("search failed");
+        assert_eq!(files.len(), 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn test_search_eventual_duplicates_by_name() {
         let files = vec![
@@ -258,6 +395,7 @@ mod tests {
             enable_search_by_name: true,
             include_hidden_files: false,
             include_hashes_in_output: false,
+            follow_symlinks: None,
             hash: None,
             output: CliOutput::Standard,
         };
@@ -300,6 +438,7 @@ mod tests {
             enable_search_by_name: false,
             include_hidden_files: false,
             include_hashes_in_output: false,
+            follow_symlinks: None,
             hash: Some(vec!["md5".to_string(), "sha256".to_string()]),
             output: CliOutput::Standard,
         };

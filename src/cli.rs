@@ -16,6 +16,7 @@ pub struct FindingConfig {
     pub enable_search_by_name: bool,
     pub include_hidden_files: bool,
     pub include_hashes_in_output: bool,
+    pub follow_symlinks: Option<usize>,
     pub hash: Option<Vec<String>>,
     pub output: CliOutput,
 }
@@ -90,6 +91,15 @@ fn build_command_context() -> Command {
                 .long("hidden-files")
                 .help("Allow duplicate finding for hidden files")
                 .action(ArgAction::SetTrue),
+        )
+        .arg(
+            Arg::new("follow_symlinks")
+                .short('s')
+                .long("follow-symlinks")
+                .value_name("max-depth")
+                .value_parser(clap::value_parser!(usize))
+                .requires("path")
+                .help("Follow symlinks to directories, but no deeper than the specified max depth (required when this argument is used)"),
         )
         .arg(
             Arg::new("csv_display")
@@ -207,6 +217,7 @@ fn display_help() {
     println!("  -n, --name\t\t\t\tFind the duplicates by their name (faster option).\n\t\t\t\t\tSelected by default if both -n and -a arguments are not specified.\n");
     println!("  -a, --hash-algorithm\t\t\tFind the duplicates based on file content (slower option).\n\t\t\t\t\tIt can be used to compare the content of the files.\n\t\t\t\t\tYou can choose between: md5, sha1, sha224, sha256, sha384, sha512,\n\t\t\t\t\tsha3-224, sha3-256, sha3-384, sha3-512, blake2b-512, blake2s-256 and whirlpool.\n");
     println!("  -f, --hidden-files\t\t\tEnable search for hidden files.\n");
+    println!("  -s, --follow-symlinks <max-depth>\tFollow symlinks to directories, but no deeper than the specified max depth.\n\t\t\t\t\t\tThe max-depth value is required when this argument is used.\n");
     println!("  -c <path>, --csv-display\t\tExport the results to stdin in a CSV format.\n");
     println!("  -C <path>, --csv-output <path>\tExport the results in a CSV file.\n");
     println!("  -j <path>, --json-display\t\tExport the results to stdin in a JSON format.\n");
@@ -288,6 +299,7 @@ fn parse_user_choices(matches: &ArgMatches) -> Result<FindingConfig, DeepFinderE
         enable_search_by_name: matches.get_flag("name") || !matches.contains_id("hash_algorithm"),
         include_hidden_files: matches.get_flag("hidden_files"),
         include_hashes_in_output: matches.contains_id("hash_algorithm") && matches.get_flag("include_hashes"),
+        follow_symlinks: matches.get_one::<usize>("follow_symlinks").copied(),
         hash,
         output,
     })
@@ -336,6 +348,7 @@ mod tests {
             enable_search_by_name: true,
             include_hidden_files: true,
             include_hashes_in_output: false,
+            follow_symlinks: None,
             hash: Some(vec!["md5".to_string(), "sha256".to_string()]),
             output,
         };
@@ -347,7 +360,43 @@ mod tests {
         let matches_error2: ArgMatches = command_context.clone().get_matches_from(vec!["deepfinder", "/test", "-a", "md5,sha256", "-f", "-n", "-J", "./output.json"]); // Wrong searching path.
         assert!(parse_user_choices(&matches_error2).is_err());
 
-        let matches_error3: ArgMatches = command_context.get_matches_from(vec!["deepfinder", "/tmp", "-a", "md5,sha256", "-f", "-n", "-J", "/test/output.json"]); // Wrong output path.
+        let matches_error3: ArgMatches = command_context.clone().get_matches_from(vec!["deepfinder", "/tmp", "-a", "md5,sha256", "-f", "-n", "-J", "/test/output.json"]); // Wrong output path.
         assert!(parse_user_choices(&matches_error3).is_err());
+
+        // `--follow-symlinks` requires a max-depth value: clap itself rejects the
+        // argument when used without one, hence `try_get_matches_from` (get_matches_from
+        // would call exit() and abort the test process).
+        assert!(command_context
+            .clone()
+            .try_get_matches_from(vec!["deepfinder", "/tmp", "--follow-symlinks"])
+            .is_err());
+
+        let matches_symlinks: ArgMatches = if cfg!(target_family = "unix") {
+            command_context.clone().get_matches_from(vec!["deepfinder", "/tmp", "--follow-symlinks", "3"])
+        } else {
+            command_context.clone().get_matches_from(vec!["deepfinder", "C:\\Windows", "--follow-symlinks", "3"])
+        };
+        let expected_follow_symlinks: FindingConfig = if cfg!(target_family = "unix") {
+            FindingConfig {
+                search_path: "/tmp".to_string(),
+                enable_search_by_name: true,
+                include_hidden_files: false,
+                include_hashes_in_output: false,
+                follow_symlinks: Some(3),
+                hash: None,
+                output: CliOutput::Standard,
+            }
+        } else {
+            FindingConfig {
+                search_path: "C:\\Windows".to_string(),
+                enable_search_by_name: true,
+                include_hidden_files: false,
+                include_hashes_in_output: false,
+                follow_symlinks: Some(3),
+                hash: None,
+                output: CliOutput::Standard,
+            }
+        };
+        assert_eq!(parse_user_choices(&matches_symlinks).unwrap(), expected_follow_symlinks);
     }
 }

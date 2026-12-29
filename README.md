@@ -17,6 +17,7 @@ However, DeepFinder has the ability to save the output in different formats like
 - [x] Find duplicate files in a directory and its subdirectories with the same name or not
 - [x] Generate a report in JSON, CSV or XML format
 - [x] Can be used in a script or integrated into another software
+- [x] Safe by default: symbolic links to directories are never followed (prevents infinite recursion and stack overflow DoS on untrusted mounts)
 
 
 ## Installation
@@ -84,6 +85,9 @@ Options:
                                         sha3-224, sha3-256, sha3-384, sha3-512, blake2b-512, blake2s-256 and whirlpool.
 
   -f, --hidden-files                    Enable search for hidden files.
+
+  -s, --follow-symlinks <max-depth>     Follow symlinks to directories, but no deeper than the specified max depth.
+                                        The max-depth value is required when this argument is used.
 
   -c <path>, --csv-display              Export the results to stdin in a CSV format.
 
