@@ -125,65 +125,81 @@ pub fn is_valid_folder_path(path: &str) -> Result<String, SystemError> {
 }
 
 /// This function is responsible for managing file hashing.
+/// It computes the checksum of the file for each hash algorithm provided and stores
+/// it in the file's checksum map.
+///
+/// # Arguments
+///
+/// * `file` - The virtual file to hash, updated in place with its checksums.
+/// * `hash_algorithms` - The hash algorithms to use when hashing the file.
+///
+pub fn manage_hash(file: &mut VirtualFile, hash_algorithms: &[String]) {
+    for hash_algorithm in hash_algorithms {
+        if let Some(checksum) = hash_file(&file.full_path, hash_algorithm) {
+            file.update_checksum(hash_algorithm, checksum);
+        }
+    }
+}
+
+/// This function is responsible for dispatching the hashing to the proper algorithm.
 /// It returns the checksum of the file, using the hash algorithm provided.
 ///
 /// # Arguments
 ///
-/// * `file` - The password to hash.
-/// * `hash` - The hash algorithm to use.
+/// * `path` - The path of the file to hash.
+/// * `hash_algorithm` - The name of the hash algorithm to use.
 ///
 /// # Returns
 ///
-/// The hashed file, or None if the hash algorithm is not supported.
+/// The checksum of the file as a hexadecimal string, or None if the file cannot be read
+/// or the hash algorithm is not supported.
 ///
-pub fn manage_hash(file: &str, hash: &str) -> Option<String> {
-    match hash {
-        "md5" => hash_with_digest(Md5::new(), file),
-        "sha1" => hash_with_digest(Sha1::new(), file),
-        "sha224" => hash_with_digest(Sha224::new(), file),
-        "sha256" => hash_with_digest(Sha256::new(), file),
-        "sha384" => hash_with_digest(Sha384::new(), file),
-        "sha512" => hash_with_digest(Sha512::new(), file),
-        "sha3-224" => hash_with_digest(Sha3_224::new(), file),
-        "sha3-256" => hash_with_digest(Sha3_256::new(), file),
-        "sha3-384" => hash_with_digest(Sha3_384::new(), file),
-        "sha3-512" => hash_with_digest(Sha3_512::new(), file),
-        "blake2b-512" => hash_with_digest(Blake2b512::new(), file),
-        "blake2s-256" => hash_with_digest(Blake2s256::new(), file),
-        "whirlpool" => hash_with_digest(Whirlpool::new(), file),
+fn hash_file(path: &str, hash_algorithm: &str) -> Option<String> {
+    let input: File = File::open(path).ok()?;
+    let mut reader: BufReader<File> = BufReader::new(input);
+
+    match hash_algorithm {
+        "md5" => Some(hash_with_digest(Md5::new(), &mut reader)),
+        "sha1" => Some(hash_with_digest(Sha1::new(), &mut reader)),
+        "sha224" => Some(hash_with_digest(Sha224::new(), &mut reader)),
+        "sha256" => Some(hash_with_digest(Sha256::new(), &mut reader)),
+        "sha384" => Some(hash_with_digest(Sha384::new(), &mut reader)),
+        "sha512" => Some(hash_with_digest(Sha512::new(), &mut reader)),
+        "sha3-224" => Some(hash_with_digest(Sha3_224::new(), &mut reader)),
+        "sha3-256" => Some(hash_with_digest(Sha3_256::new(), &mut reader)),
+        "sha3-384" => Some(hash_with_digest(Sha3_384::new(), &mut reader)),
+        "sha3-512" => Some(hash_with_digest(Sha3_512::new(), &mut reader)),
+        "blake2b-512" => Some(hash_with_digest(Blake2b512::new(), &mut reader)),
+        "blake2s-256" => Some(hash_with_digest(Blake2s256::new(), &mut reader)),
+        "whirlpool" => Some(hash_with_digest(Whirlpool::new(), &mut reader)),
         _ => None,
     }
 }
 
-/// This function is responsible for calculating file hash with a specified algorithm.
-/// It returns the file hash.
+/// This function is responsible for calculating the file hash with a specified algorithm.
+/// It is generic over the hasher type, so each call site monomorphizes it to a single
+/// concrete algorithm (this is what lets the dispatch match in `hash_file` compile).
 ///
 /// # Arguments
 ///
 /// * `hasher` - The hasher to use, it must implement the Digest trait.
-/// * `file` - The file to hash.
+/// * `reader` - The reader positioned at the beginning of the file to hash.
 ///
 /// # Returns
 ///
-/// The file hash as a hexadecimal string, or None if the file cannot be read.
+/// The file hash as a hexadecimal string.
 ///
-fn hash_with_digest<D: Digest>(mut hasher: D, path: &str) -> Option<String> {
-    let input: File = File::open(path).ok()?;
-    let mut reader: BufReader<File> = BufReader::new(input);
-
-    let digest = {
-        let mut buffer: [u8; 1024] = [0; 1024];
-        loop {
-            let count: usize = reader.read(&mut buffer).unwrap();
-            if count == 0 {
-                break;
-            }
-            hasher.update(&buffer[..count]);
+fn hash_with_digest<D: Digest>(mut hasher: D, reader: &mut BufReader<File>) -> String {
+    let mut buffer: [u8; 1024] = [0; 1024];
+    while let Ok(count) = reader.read(&mut buffer) {
+        if count == 0 {
+            break;
         }
-        hasher.finalize()
-    };
+        
+        hasher.update(&buffer[..count]);
+    }
 
-    Some(hex::encode(digest))
+    hex::encode(hasher.finalize())
 }
 
 /// This function sends the invalid chars for windows platforms.

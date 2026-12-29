@@ -143,11 +143,7 @@ fn hash_handler(hash_algorithms: &[String], virtual_files: &mut Vec<VirtualFile>
         let hash_algorithms: Arc<Vec<String>> = Arc::clone(&hash_algorithms);
         threads.push(thread::spawn(move || {
             for file in &mut chunk_files {
-                for hash_algorithm in hash_algorithms.iter() {
-                    if let Some(hash) = system::manage_hash(&file.full_path, hash_algorithm) {
-                        file.update_checksum(hash_algorithm, hash);
-                    }
-                }
+                system::manage_hash(file, &hash_algorithms);
             }
             chunk_files
         }));
