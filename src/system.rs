@@ -11,7 +11,7 @@ use sha3::{Sha3_224, Sha3_256, Sha3_384, Sha3_512};
 use std::{
     collections::HashMap,
     fs::{self, File},
-    io::{BufReader, Read},
+    io::Read,
     path::{Path, PathBuf},
 };
 use whirlpool::Whirlpool;
@@ -155,23 +155,22 @@ pub fn manage_hash(file: &mut VirtualFile, hash_algorithms: &[String]) {
 /// or the hash algorithm is not supported.
 ///
 fn hash_file(path: &str, hash_algorithm: &str) -> Option<String> {
-    let input: File = File::open(path).ok()?;
-    let mut reader: BufReader<File> = BufReader::new(input);
+    let mut input: File = File::open(path).ok()?;
 
     match hash_algorithm {
-        "md5" => Some(hash_with_digest(Md5::new(), &mut reader)),
-        "sha1" => Some(hash_with_digest(Sha1::new(), &mut reader)),
-        "sha224" => Some(hash_with_digest(Sha224::new(), &mut reader)),
-        "sha256" => Some(hash_with_digest(Sha256::new(), &mut reader)),
-        "sha384" => Some(hash_with_digest(Sha384::new(), &mut reader)),
-        "sha512" => Some(hash_with_digest(Sha512::new(), &mut reader)),
-        "sha3-224" => Some(hash_with_digest(Sha3_224::new(), &mut reader)),
-        "sha3-256" => Some(hash_with_digest(Sha3_256::new(), &mut reader)),
-        "sha3-384" => Some(hash_with_digest(Sha3_384::new(), &mut reader)),
-        "sha3-512" => Some(hash_with_digest(Sha3_512::new(), &mut reader)),
-        "blake2b-512" => Some(hash_with_digest(Blake2b512::new(), &mut reader)),
-        "blake2s-256" => Some(hash_with_digest(Blake2s256::new(), &mut reader)),
-        "whirlpool" => Some(hash_with_digest(Whirlpool::new(), &mut reader)),
+        "md5" => Some(hash_with_digest(Md5::new(), &mut input)),
+        "sha1" => Some(hash_with_digest(Sha1::new(), &mut input)),
+        "sha224" => Some(hash_with_digest(Sha224::new(), &mut input)),
+        "sha256" => Some(hash_with_digest(Sha256::new(), &mut input)),
+        "sha384" => Some(hash_with_digest(Sha384::new(), &mut input)),
+        "sha512" => Some(hash_with_digest(Sha512::new(), &mut input)),
+        "sha3-224" => Some(hash_with_digest(Sha3_224::new(), &mut input)),
+        "sha3-256" => Some(hash_with_digest(Sha3_256::new(), &mut input)),
+        "sha3-384" => Some(hash_with_digest(Sha3_384::new(), &mut input)),
+        "sha3-512" => Some(hash_with_digest(Sha3_512::new(), &mut input)),
+        "blake2b-512" => Some(hash_with_digest(Blake2b512::new(), &mut input)),
+        "blake2s-256" => Some(hash_with_digest(Blake2s256::new(), &mut input)),
+        "whirlpool" => Some(hash_with_digest(Whirlpool::new(), &mut input)),
         _ => None,
     }
 }
@@ -183,15 +182,15 @@ fn hash_file(path: &str, hash_algorithm: &str) -> Option<String> {
 /// # Arguments
 ///
 /// * `hasher` - The hasher to use, it must implement the Digest trait.
-/// * `reader` - The reader positioned at the beginning of the file to hash.
+/// * `file` - The file positioned at the beginning of the file to hash.
 ///
 /// # Returns
 ///
 /// The file hash as a hexadecimal string.
 ///
-fn hash_with_digest<D: Digest>(mut hasher: D, reader: &mut BufReader<File>) -> String {
-    let mut buffer: [u8; 1024] = [0; 1024];
-    while let Ok(count) = reader.read(&mut buffer) {
+fn hash_with_digest<D: Digest>(mut hasher: D, file: &mut File) -> String {
+    let mut buffer: [u8; 8192] = [0; 8192];
+    while let Ok(count) = file.read(&mut buffer) {
         if count == 0 {
             break;
         }
