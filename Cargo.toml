@@ -10,7 +10,7 @@ keywords = ["deepfinder", "duplicate", "finder", "hash", "file", "directory"]
 [dependencies]
 clap = { version = "4.6.10", features = ["std"], default-features = false }
 num_cpus = { version = "1.17.0", default-features = false }
-serde_json = { version = "1.0.157", features = ["std"], default-features = false }
+serde_json = { version = "1.0.158", features = ["std"], default-features = false }
 serde = { version = "1.0.230", features = ["derive"], default-features = false }
 csv = { version = "1.4.0", default-features = false }
 serde-xml-rs = { version = "0.8.2", default-features = false }
