@@ -51,6 +51,7 @@ pub fn search_engine_scheduler(config: &FindingConfig) -> Result<(), DeepFinderE
     )
     .map_err(DeepFinderError::SystemError)?;
     let mut virtual_files: Vec<VirtualFile> = build_virtual_files(&file_paths);
+    drop(file_paths); // Drop the file_paths vector to free memory, as it's no longer needed.
     
     if let Some(hash_algorithms) = &config.hash {
         if !config.enable_search_by_name {

@@ -129,6 +129,8 @@ fn csv_display(duplicates: &[DuplicateFile], path: Option<&str>, include_hashes:
         .map_err(|e| DeepFinderError::SystemError(SystemError::UnableToSerialize("csv".to_string(), e.to_string())))?;
 
     for (idx, file) in duplicates.iter().enumerate() {
+        let paths_str: String = file.paths.iter().map(String::as_str).collect::<Vec<_>>().join("\n");
+
         if include_hashes {
             let checksums_str: String =  file.checksums.as_ref().map_or_else(
                 || "N/A".to_string(),
@@ -144,7 +146,7 @@ fn csv_display(duplicates: &[DuplicateFile], path: Option<&str>, include_hashes:
                 [
                     &(idx + 1).to_string(),
                     &file.name,
-                    &file.paths.iter().cloned().collect::<Vec<String>>().join("\n"),
+                    &paths_str,
                     &file.paths.len().to_string(),
                     &file.size.to_string(),
                     &checksums_str,
@@ -155,7 +157,7 @@ fn csv_display(duplicates: &[DuplicateFile], path: Option<&str>, include_hashes:
                 [   
                     &(idx + 1).to_string(),
                     &file.name,
-                    &file.paths.iter().cloned().collect::<Vec<String>>().join("\n"),
+                    &paths_str,
                     &file.paths.len().to_string(),
                     &file.size.to_string(),
                 ]
