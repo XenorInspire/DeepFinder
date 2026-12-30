@@ -12,7 +12,7 @@ use std::{
     collections::HashMap,
     fs::{self, File},
     io::{BufReader, Read},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use whirlpool::Whirlpool;
 
@@ -24,6 +24,8 @@ use std::os::windows::fs::MetadataExt;
 
 /// This struct represents a virtual file on the system.
 /// It permits the program to store the file's name, size, full path and checksum properly.
+/// Names and paths go through a lossy conversion when crossing the OS string boundary:
+/// non-UTF-8 names are kept (with U+FFFD replacement characters) instead of being dropped.
 ///
 #[derive(Debug, Clone)]
 pub struct VirtualFile {
@@ -62,13 +64,11 @@ impl VirtualFile {
 /// # Returns
 ///
 /// Ok(String) if the path/filename is valid, containing the full path, SystemError otherwise.
+/// Non-UTF-8 file names are accepted (they are lossily converted for the invalid-character check).
 ///
 pub fn is_valid_file_path(path: &str) -> Result<String, SystemError> {
     let filename: String = match Path::new(path).file_name() {
-        Some(f) => match f.to_str() {
-            Some(f) => f.to_string(),
-            None => return Err(SystemError::InvalidPath(path.to_string())),
-        },
+        Some(f) => f.to_string_lossy().into_owned(),
         None => return Err(SystemError::InvalidPath(path.to_string())),
     };
 
@@ -238,16 +238,9 @@ fn build_full_path(path: &str) -> Result<String, SystemError> {
     let full_path: String = if Path::new(path).is_absolute() {
         path.to_string()
     } else {
-        let current_dir: String = match std::env::current_dir() {
-            Ok(c) => match c.to_str() {
-                Some(s) => s.to_string(),
-                None => return Err(SystemError::InvalidPath(path.to_string())),
-            },
-            Err(e) => {
-                return Err(SystemError::UnableToGetCurrentDir(e.to_string()));
-            }
-        };
-        current_dir + "/" + path.trim_start_matches("./")
+        let current_dir: PathBuf = std::env::current_dir().map_err(|e| SystemError::UnableToGetCurrentDir(e.to_string()))?;
+        let final_dir: String = current_dir.to_string_lossy().into_owned();
+        final_dir + "/" + path.trim_start_matches("./")
     };
 
     Ok(full_path)
@@ -257,22 +250,24 @@ fn build_full_path(path: &str) -> Result<String, SystemError> {
 ///
 /// # Arguments
 ///
-/// * `file_paths` - A vector of strings that holds the file paths.
+/// * `file_paths` - A slice of file paths (OS strings).
 ///
 /// # Returns
 ///
-/// A vector of VirtualFile structs. Empty if no paths are provided.
+/// A vector of VirtualFile structs, one per path: non-UTF-8 names are kept via a lossy
+/// conversion, so no scanned file is ever silently dropped. Empty if no paths are provided.
 ///
-pub fn build_virtual_files(file_paths: &Vec<String>) -> Vec<VirtualFile> {
-    let mut virtual_files: Vec<VirtualFile> = Vec::new();
+pub fn build_virtual_files(file_paths: &[PathBuf]) -> Vec<VirtualFile> {
+    let mut virtual_files: Vec<VirtualFile> = Vec::with_capacity(file_paths.len());
     for path in file_paths {
+        let path_str: String = path.to_string_lossy().into_owned();
         let file: VirtualFile = VirtualFile {
-            name: match Path::new(path).file_name().and_then(|n| n.to_str()) {
-                Some(n) => n.to_string(),
-                None => continue,
-            },
-            size: get_file_size(path),
-            full_path: path.clone(),
+            name: Path::new(path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path_str.clone()),
+            size: get_file_size(&path_str),
+            full_path: path_str,
             checksums: None,
         };
         virtual_files.push(file);
@@ -365,9 +360,9 @@ mod tests {
 
     #[test]
     fn test_build_virtual_files() {
-        let file_paths: Vec<String> = vec![
-            "/test1/test1.txt".to_string(),
-            "/test2/test2.txt".to_string(),
+        let file_paths: Vec<PathBuf> = vec![
+            PathBuf::from("/test1/test1.txt"),
+            PathBuf::from("/test2/test2.txt"),
         ];
         let virtual_files: Vec<VirtualFile> = build_virtual_files(&file_paths);
 
@@ -380,5 +375,23 @@ mod tests {
         assert_eq!(virtual_files[1].size, 0);
         assert_eq!(virtual_files[0].full_path, "/test1/test1.txt");
         assert_eq!(virtual_files[1].full_path, "/test2/test2.txt");
+    }
+
+    #[test]
+    fn test_build_virtual_files_keeps_non_utf8_names() {
+        /// Non-UTF-8 file names must NOT be dropped: they are kept through a lossy
+        /// conversion (U+FFFD replacement characters), so no file is silently skipped.
+        #[cfg(target_family = "unix")]
+        use std::os::unix::ffi::OsStringExt;
+
+        // 0xff is not valid UTF-8 on its own; OsString holds the raw bytes on Unix.
+        let mut name_bytes: Vec<u8> = b"/latin".to_vec();
+        name_bytes.push(0xff);
+        let non_utf8_path = PathBuf::from(std::ffi::OsString::from_vec(name_bytes));
+        let virtual_files: Vec<VirtualFile> = build_virtual_files(std::slice::from_ref(&non_utf8_path));
+
+        assert_eq!(virtual_files.len(), 1);
+        assert!(virtual_files[0].name.contains('\u{fffd}'));
+        assert_eq!(virtual_files[0].full_path, non_utf8_path.to_string_lossy());
     }
 }

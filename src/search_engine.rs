@@ -9,10 +9,14 @@ use crate::{
 // External crates.
 use serde::Serialize;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
+    ffi::OsString,
     fs,
+    mem::take,
+    path::{Path, PathBuf},
     sync::Arc,
     thread::{self, JoinHandle},
+    vec::IntoIter,
 };
 
 #[derive(Clone, Eq, PartialEq, Serialize)]
@@ -40,8 +44,8 @@ enum DuplicateKey<'a> {
 /// The result of the search engine scheduler, DeepFinderError otherwise.
 ///
 pub fn search_engine_scheduler(config: &FindingConfig) -> Result<(), DeepFinderError> {
-    let file_paths: Vec<String> = search_files(
-        &config.search_path,
+    let file_paths: Vec<PathBuf> = search_files(
+        Path::new(&config.search_path),
         config.include_hidden_files,
         config.follow_symlinks,
     )
@@ -70,22 +74,23 @@ pub fn search_engine_scheduler(config: &FindingConfig) -> Result<(), DeepFinderE
 ///
 /// # Arguments
 ///
-/// * `dir` - A string slice that holds the directory to search.
+/// * `dir` - A path that holds the directory to search.
 /// * `include_hidden_files` - A boolean that indicates if hidden files should be included in the search or not.
 /// * `follow_symlinks_depth` - An optional maximum number of symlink traversals allowed when descending
 ///   into symlinked directories (`None` by default, meaning symlinks are never followed).
 ///
 /// # Returns
 ///
-/// A vector of strings with the files found in the directory, SystemError otherwise.
+/// A vector of paths (`PathBuf`) with the files found in the directory, SystemError otherwise.
+/// Paths whose file name is not valid Unicode (e.g. Latin-1 or binary names) are kept as-is:
+/// no scanned entry is ever dropped because of its encoding.
 ///
-pub fn search_files(dir: &str, include_hidden_files: bool, follow_symlinks_depth: Option<usize>) -> Result<Vec<String>, SystemError> {
-    let mut files: Vec<String> = Vec::new();
+pub fn search_files(dir: &Path, include_hidden_files: bool, follow_symlinks_depth: Option<usize>) -> Result<Vec<PathBuf>, SystemError> {
+    let mut files: Vec<PathBuf> = Vec::new();
     // Explicit queue of (path, symlink depth). push_front keeps a deterministic
     // depth-first traversal, close to the former recursive implementation.
-    let mut queue: std::collections::VecDeque<(std::path::PathBuf, usize)> =
-        std::collections::VecDeque::new();
-    queue.push_back((std::path::PathBuf::from(dir), 0));
+    let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+    queue.push_back((dir.to_path_buf(), 0));
 
     while let Some((path, symlink_depth)) = queue.pop_front() {
         let read_dir =
@@ -99,12 +104,12 @@ pub fn search_files(dir: &str, include_hidden_files: bool, follow_symlinks_depth
             // `file_type()` does NOT follow symlinks, which is what makes
             // symlink loops (e.g. `ln -s . loop`) harmless.
             let Ok(file_type) = entry.file_type() else { continue };
-            let name = entry.file_name();
-            if !include_hidden_files && name.to_str().is_some_and(|n| n.starts_with('.')) {
+            let name: OsString = entry.file_name();
+            if !include_hidden_files && name.to_string_lossy().starts_with('.') {
                 continue;
             }
 
-            let entry_path = entry.path();
+            let entry_path: PathBuf = entry.path();
             if file_type.is_symlink() {
                 // Symlinked directories are only followed when the user opted in,
                 // and the traversal is bounded by the requested depth.
@@ -113,19 +118,12 @@ pub fn search_files(dir: &str, include_hidden_files: bool, follow_symlinks_depth
                 if is_followable_dir {
                     queue.push_front((entry_path, symlink_depth + 1));
                 } else if entry_path.is_file() {
-                    // Symlinks pointing to files are always counted as files (this matches
-                    // the former `path.is_file()` behavior and cannot cause infinite recursion).
-                    if let Some(p) = entry_path.to_str() {
-                        files.push(p.to_string());
-                    }
+                    files.push(entry_path);
                 }
             } else if file_type.is_dir() {
-                // Real directory: iterative descent, no stack risk, no depth limit.
                 queue.push_front((entry_path, symlink_depth));
-            } else if file_type.is_file()
-                && let Some(p) = entry_path.to_str()
-            {
-                files.push(p.to_string());
+            } else if file_type.is_file() {
+                files.push(entry_path);
             }
         }
     }
@@ -154,7 +152,7 @@ fn hash_handler(hash_algorithms: &[String], virtual_files: &mut Vec<VirtualFile>
     let chunk_size: usize = file_count.div_ceil(worker_count);
     let hash_algorithms: Arc<Vec<String>> = Arc::new(hash_algorithms.to_vec());
     let mut threads: Vec<JoinHandle<Vec<VirtualFile>>> = Vec::new();
-    let mut files = std::mem::take(virtual_files).into_iter();
+    let mut files: IntoIter<VirtualFile> = take(virtual_files).into_iter();
 
     loop {
         let mut chunk_files: Vec<VirtualFile> = files.by_ref().take(chunk_size).collect();
@@ -276,7 +274,7 @@ mod tests {
 
         // By default (None), the symlink loop must be ignored: the search terminates
         // and finds exactly the single regular file.
-        let files = search_files(root.to_str().unwrap(), false, None).expect("search failed");
+        let files = search_files(&root, false, None).expect("search failed");
         assert_eq!(files.len(), 1);
         assert!(files[0].ends_with("file.txt"));
 
@@ -285,7 +283,7 @@ mod tests {
 
     #[test]
     fn test_search_files_follows_symlinked_dirs_up_to_max_depth() {
-        let root = make_temp_dir("follow");
+        let root: PathBuf = make_temp_dir("follow");
 
         // root/link -> root/deep/file.txt
         fs::create_dir_all(root.join("deep")).expect("unable to create deep dir");
@@ -297,12 +295,12 @@ mod tests {
         let _ = std::os::windows::fs::symlink_dir("deep", root.join("link"));
 
         // Depth 0: the symlink is not followed, only the real file is found.
-        let files = search_files(root.to_str().unwrap(), false, Some(0)).expect("search failed");
+        let files = search_files(&root, false, Some(0)).expect("search failed");
         assert_eq!(files.len(), 1);
 
         // Depth 1: the symlinked directory is followed once, the file is found twice
         // (once through the real path, once through the symlinked path).
-        let files = search_files(root.to_str().unwrap(), false, Some(1)).expect("search failed");
+        let files = search_files(&root, false, Some(1)).expect("search failed");
         assert_eq!(files.len(), 2);
 
         let _ = fs::remove_dir_all(&root);
@@ -310,7 +308,7 @@ mod tests {
 
     #[test]
     fn test_search_files_bounded_depth_with_symlink_loop() {
-        let root = make_temp_dir("bounded");
+        let root: PathBuf = make_temp_dir("bounded");
         fs::write(root.join("file.txt"), b"content").expect("unable to write file");
 
         #[cfg(target_family = "unix")]
@@ -320,7 +318,7 @@ mod tests {
 
         // Even with follow-symlinks enabled, a loop cannot recurse infinitely:
         // the traversal is bounded by max depth and must terminate.
-        let files = search_files(root.to_str().unwrap(), false, Some(100)).expect("search failed");
+        let files: Vec<PathBuf> = search_files(&root, false, Some(100)).expect("search failed");
 
         // The loop is traversed a bounded number of times (a handful, never infinitely),
         // so file.txt is found at least twice (real path + symlink) but stays bounded.
@@ -332,7 +330,7 @@ mod tests {
 
     #[test]
     fn test_search_files_counts_symlink_to_file() {
-        let root = make_temp_dir("filelink");
+        let root: PathBuf = make_temp_dir("filelink");
         fs::write(root.join("file.txt"), b"content").expect("unable to write file");
 
         #[cfg(target_family = "unix")]
@@ -341,7 +339,7 @@ mod tests {
         let _ = std::os::windows::fs::symlink_file("file.txt", root.join("filelink.txt"));
 
         // A symlink pointing to a file is always counted as a file, even by default.
-        let files = search_files(root.to_str().unwrap(), false, None).expect("search failed");
+        let files: Vec<PathBuf> = search_files(&root, false, None).expect("search failed");
         assert_eq!(files.len(), 2);
         assert!(files.iter().any(|f| f.ends_with("file.txt")));
         assert!(files.iter().any(|f| f.ends_with("filelink.txt")));
@@ -351,7 +349,7 @@ mod tests {
 
     #[test]
     fn test_search_files_deep_real_tree_no_stack_overflow() {
-        let root = make_temp_dir("deeptree");
+        let root: PathBuf = make_temp_dir("deeptree");
 
         // Build a real tree 200 levels deep: the iterative walk must not overflow the stack.
         let mut current = root.clone();
@@ -361,8 +359,32 @@ mod tests {
         }
         fs::write(current.join("file.txt"), b"content").expect("unable to write file");
 
-        let files = search_files(root.to_str().unwrap(), false, None).expect("search failed");
+        let files = search_files(&root, false, None).expect("search failed");
         assert_eq!(files.len(), 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_search_files_keeps_non_utf8_names() {
+        let root: PathBuf = make_temp_dir("nonutf8");
+
+        // A regular file with a UTF-8 name.
+        fs::write(root.join("file.txt"), b"content").expect("unable to write file");
+
+        // A file whose name contains an invalid UTF-8 byte (0xff).
+        #[cfg(target_family = "unix")]
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let mut non_utf8_name = root.as_os_str().as_bytes().to_vec();
+        non_utf8_name.extend_from_slice(b"/latin\xff.bin");
+        let non_utf8_path = std::path::PathBuf::from(std::ffi::OsString::from_vec(non_utf8_name));
+        fs::write(&non_utf8_path, b"content").expect("unable to write file");
+
+        let files = search_files(&root, false, None).expect("search failed");
+        // Both files must be present: nothing is dropped because of its encoding.
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().any(|f| f == &non_utf8_path));
 
         let _ = fs::remove_dir_all(&root);
     }
