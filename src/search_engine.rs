@@ -251,7 +251,7 @@ mod tests {
 
     /// Creates a unique temporary directory for a test.
     fn make_temp_dir(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir: PathBuf = std::env::temp_dir().join(format!(
             "deepfinder_test_{tag}_{}",
             std::process::id()
         ));
@@ -300,7 +300,7 @@ mod tests {
 
         // Depth 1: the symlinked directory is followed once, the file is found twice
         // (once through the real path, once through the symlinked path).
-        let files = search_files(&root, false, Some(1)).expect("search failed");
+        let files: Vec<PathBuf> = search_files(&root, false, Some(1)).expect("search failed");
         assert_eq!(files.len(), 2);
 
         let _ = fs::remove_dir_all(&root);
