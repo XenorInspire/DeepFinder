@@ -217,7 +217,7 @@ fn display_help() {
     println!("  -n, --name\t\t\t\tFind the duplicates by their name (faster option).\n\t\t\t\t\tSelected by default if both -n and -a arguments are not specified.\n");
     println!("  -a, --hash-algorithm\t\t\tFind the duplicates based on file content (slower option).\n\t\t\t\t\tIt can be used to compare the content of the files.\n\t\t\t\t\tYou can choose between: md5, sha1, sha224, sha256, sha384, sha512,\n\t\t\t\t\tsha3-224, sha3-256, sha3-384, sha3-512, blake2b-512, blake2s-256 and whirlpool.\n");
     println!("  -f, --hidden-files\t\t\tEnable search for hidden files.\n");
-    println!("  -s, --follow-symlinks <max-depth>\tFollow symlinks to directories, but no deeper than the specified max depth.\n\t\t\t\t\t\tThe max-depth value is required when this argument is used.\n");
+    println!("  -s, --follow-symlinks <max-depth>\tFollow symlinks to directories, but no deeper than the specified max depth.\n\t\t\t\t\tThe max-depth value is required when this argument is used.\n");
     println!("  -c <path>, --csv-display\t\tExport the results to stdin in a CSV format.\n");
     println!("  -C <path>, --csv-output <path>\tExport the results in a CSV file.\n");
     println!("  -j <path>, --json-display\t\tExport the results to stdin in a JSON format.\n");
@@ -266,6 +266,10 @@ pub fn run() -> Result<FindingConfig, DeepFinderError> {
 /// Ok(FindingConfig) if the user's choices are valid, DeepFinderError otherwise.
 ///
 fn parse_user_choices(matches: &ArgMatches) -> Result<FindingConfig, DeepFinderError> {
+    if matches.get_flag("name") && matches.contains_id("hash_algorithm") {
+        return Err(DeepFinderError::ArgError(ArgError::NameAndHashConflict));
+    }
+
     let search_path: String = matches
         .get_one::<String>("path")
         .ok_or(DeepFinderError::ArgError(ArgError::NoPathSpecified))
@@ -335,17 +339,17 @@ mod tests {
         let matches: ArgMatches;
         let output: CliOutput = if cfg!(target_family = "unix") {
             search_path = "/tmp".to_string();
-            matches = command_context.clone().get_matches_from(vec!["deepfinder", "/tmp", "-a", "md5,sha256", "-f", "-n", "-C", "/tmp/output.csv"]);
+            matches = command_context.clone().get_matches_from(vec!["deepfinder", "/tmp", "-a", "md5,sha256", "-f", "-C", "/tmp/output.csv"]);
             CliOutput::CsvFile("/tmp/output.csv".to_string())
         } else {
             search_path = "C:\\Windows".to_string();
-            matches = command_context.clone().get_matches_from(vec!["deepfinder", "C:\\Windows\\", "-a", "md5,sha256", "-f", "-n", "-C", "C:\\output.csv"]);
+            matches = command_context.clone().get_matches_from(vec!["deepfinder", "C:\\Windows\\", "-a", "md5,sha256", "-f", "-C", "C:\\output.csv"]);
             CliOutput::CsvFile("C:\\output.csv".to_string())
         };
 
         let expected: FindingConfig = FindingConfig {
             search_path,
-            enable_search_by_name: true,
+            enable_search_by_name: false,
             include_hidden_files: true,
             include_hashes_in_output: false,
             follow_symlinks: None,
@@ -354,14 +358,32 @@ mod tests {
         };
         assert_eq!(parse_user_choices(&matches).unwrap(), expected);
 
-        let matches_error1: ArgMatches = command_context.clone().get_matches_from(vec!["deepfinder", "-a", "md5,sha256", "-f", "-n", "-J", "./output.json"]); // Missing searching path.
+        let matches_error1: ArgMatches = command_context.clone().get_matches_from(vec!["deepfinder", "-a", "md5,sha256", "-f", "-J", "./output.json"]); // Missing searching path.
         assert_eq!(parse_user_choices(&matches_error1).unwrap_err(), DeepFinderError::ArgError(ArgError::NoPathSpecified));
 
-        let matches_error2: ArgMatches = command_context.clone().get_matches_from(vec!["deepfinder", "/test", "-a", "md5,sha256", "-f", "-n", "-J", "./output.json"]); // Wrong searching path.
+        let matches_error2: ArgMatches = command_context.clone().get_matches_from(vec!["deepfinder", "/test", "-a", "md5,sha256", "-f", "-J", "./output.json"]); // Wrong searching path.
         assert!(parse_user_choices(&matches_error2).is_err());
 
-        let matches_error3: ArgMatches = command_context.clone().get_matches_from(vec!["deepfinder", "/tmp", "-a", "md5,sha256", "-f", "-n", "-J", "/test/output.json"]); // Wrong output path.
+        let matches_error3: ArgMatches = command_context.clone().get_matches_from(vec!["deepfinder", "/tmp", "-a", "md5,sha256", "-f", "-J", "/test/output.json"]); // Wrong output path.
         assert!(parse_user_choices(&matches_error3).is_err());
+
+        // `-n` and `-a` are mutually exclusive: they define two different duplicate
+        // semantics (same name vs same content) and cannot be combined.
+        let matches_conflict: ArgMatches = command_context.clone().get_matches_from(vec!["deepfinder", "/tmp", "-n", "-a", "md5"]);
+        assert_eq!(parse_user_choices(&matches_conflict).unwrap_err(), DeepFinderError::ArgError(ArgError::NameAndHashConflict));
+
+        // `-a` alone groups by content only: enable_search_by_name must be false.
+        let matches_hash_only: ArgMatches = command_context.clone().get_matches_from(vec!["deepfinder", "/tmp", "-a", "md5"]);
+        let expected_hash_only: FindingConfig = FindingConfig {
+            search_path: if cfg!(target_family = "unix") { "/tmp".to_string() } else { "C:\\Windows".to_string() },
+            enable_search_by_name: false,
+            include_hidden_files: false,
+            include_hashes_in_output: false,
+            follow_symlinks: None,
+            hash: Some(vec!["md5".to_string()]),
+            output: CliOutput::Standard,
+        };
+        assert_eq!(parse_user_choices(&matches_hash_only).unwrap(), expected_hash_only);
 
         // `--follow-symlinks` requires a max-depth value: clap itself rejects the
         // argument when used without one, hence `try_get_matches_from` (get_matches_from
