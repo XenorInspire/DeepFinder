@@ -279,7 +279,7 @@ mod tests {
 
     #[test]
     fn test_search_files_ignores_symlink_loops_by_default() {
-        let root = make_temp_dir("loop");
+        let root: PathBuf = make_temp_dir("loop");
 
         // A regular file that must be found.
         fs::write(root.join("file.txt"), b"content").expect("unable to write file");
@@ -291,7 +291,7 @@ mod tests {
 
         // By default (None), the symlink loop must be ignored: the search terminates
         // and finds exactly the single regular file.
-        let files = search_files(&root, false, None).expect("search failed");
+        let files: Vec<PathBuf> = search_files(&root, false, None).expect("search failed");
         assert_eq!(files.len(), 1);
         assert!(files[0].ends_with("file.txt"));
 
@@ -312,7 +312,7 @@ mod tests {
         let _ = std::os::windows::fs::symlink_dir("deep", root.join("link"));
 
         // Depth 0: the symlink is not followed, only the real file is found.
-        let files = search_files(&root, false, Some(0)).expect("search failed");
+        let files: Vec<PathBuf> = search_files(&root, false, Some(0)).expect("search failed");
         assert_eq!(files.len(), 1);
 
         // Depth 1: the symlinked directory is followed once, the file is found twice
