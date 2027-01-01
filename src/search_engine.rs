@@ -241,7 +241,20 @@ fn search_eventual_duplicates(virtual_files: &[VirtualFile], config: &FindingCon
 
     // Filter out entries with only one occurrence.
     map.retain(|_, v| v.paths.len() > 1);
-    map.into_values().collect()
+
+    // Sort by name for a deterministic output order, so two runs over the same
+    // tree produce diffable reports (HashMap iteration order is not stable).
+    let mut duplicates: Vec<DuplicateFile> = map.into_values().collect();
+    duplicates.sort_by(|a, b| {
+        a.name.cmp(&b.name).then_with(|| {
+            let mut ap: Vec<&String> = a.paths.iter().collect();
+            let mut bp: Vec<&String> = b.paths.iter().collect();
+            ap.sort();
+            bp.sort();
+            ap.cmp(&bp)
+        })
+    });
+    duplicates
 }
 
 #[cfg(test)]
@@ -392,7 +405,7 @@ mod tests {
 
     #[test]
     fn test_search_eventual_duplicates_by_name() {
-        let files = vec![
+        let files: Vec<VirtualFile> = vec![
             VirtualFile {
                 name: "file1.txt".to_string(),
                 full_path: "/tmp/file1.txt".to_string(),
@@ -477,7 +490,7 @@ mod tests {
 
     #[test]
     fn test_retain_hash_candidates_by_size() {
-        let mut files = vec![
+        let mut files: Vec<VirtualFile> = vec![
             VirtualFile {
                 name: "unique.txt".to_string(),
                 full_path: "/tmp/unique.txt".to_string(),
