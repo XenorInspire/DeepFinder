@@ -3,7 +3,7 @@ use crate::error::SystemError;
 
 // External crates.
 use blake2::{Blake2b512, Blake2s256};
-use digest::Digest;
+use digest::{Digest, DynDigest};
 use md5::Md5;
 use sha1::Sha1;
 use sha2::{Sha224, Sha256, Sha384, Sha512};
@@ -125,8 +125,7 @@ pub fn is_valid_folder_path(path: &str) -> Result<String, SystemError> {
 }
 
 /// This function is responsible for managing file hashing.
-/// It computes the checksum of the file for each hash algorithm provided and stores
-/// it in the file's checksum map.
+/// It computes the checksums of the file for ALL requested algorithms in a SINGLE pass over the file content.
 ///
 /// # Arguments
 ///
@@ -134,71 +133,61 @@ pub fn is_valid_folder_path(path: &str) -> Result<String, SystemError> {
 /// * `hash_algorithms` - The hash algorithms to use when hashing the file.
 ///
 pub fn manage_hash(file: &mut VirtualFile, hash_algorithms: &[String]) {
-    for hash_algorithm in hash_algorithms {
-        if let Some(checksum) = hash_file(&file.full_path, hash_algorithm) {
-            file.update_checksum(hash_algorithm, checksum);
+    let mut input: File = match File::open(&file.full_path) {
+        Ok(input) => input,
+        Err(_) => return, // The file cannot be read (permissions, deleted, ...): skip it.
+    };
+
+    let mut digests: Vec<Box<dyn DynDigest>> = Vec::with_capacity(hash_algorithms.len());
+    for algorithm in hash_algorithms {
+        match algorithm.as_str() {
+            "md5" => digests.push(Box::new(Md5::new())),
+            "sha1" => digests.push(Box::new(Sha1::new())),
+            "sha224" => digests.push(Box::new(Sha224::new())),
+            "sha256" => digests.push(Box::new(Sha256::new())),
+            "sha384" => digests.push(Box::new(Sha384::new())),
+            "sha512" => digests.push(Box::new(Sha512::new())),
+            "sha3-224" => digests.push(Box::new(Sha3_224::new())),
+            "sha3-256" => digests.push(Box::new(Sha3_256::new())),
+            "sha3-384" => digests.push(Box::new(Sha3_384::new())),
+            "sha3-512" => digests.push(Box::new(Sha3_512::new())),
+            "blake2b-512" => digests.push(Box::new(Blake2b512::new())),
+            "blake2s-256" => digests.push(Box::new(Blake2s256::new())),
+            "whirlpool" => digests.push(Box::new(Whirlpool::new())),
+            // Unsupported algorithm name: no hasher is created for it.
+            _ => {}
         }
     }
-}
 
-/// This function is responsible for dispatching the hashing to the proper algorithm.
-/// It returns the checksum of the file, using the hash algorithm provided.
-///
-/// # Arguments
-///
-/// * `path` - The path of the file to hash.
-/// * `hash_algorithm` - The name of the hash algorithm to use.
-///
-/// # Returns
-///
-/// The checksum of the file as a hexadecimal string, or None if the file cannot be read
-/// or the hash algorithm is not supported.
-///
-fn hash_file(path: &str, hash_algorithm: &str) -> Option<String> {
-    let mut input: File = File::open(path).ok()?;
-
-    match hash_algorithm {
-        "md5" => Some(hash_with_digest(Md5::new(), &mut input)),
-        "sha1" => Some(hash_with_digest(Sha1::new(), &mut input)),
-        "sha224" => Some(hash_with_digest(Sha224::new(), &mut input)),
-        "sha256" => Some(hash_with_digest(Sha256::new(), &mut input)),
-        "sha384" => Some(hash_with_digest(Sha384::new(), &mut input)),
-        "sha512" => Some(hash_with_digest(Sha512::new(), &mut input)),
-        "sha3-224" => Some(hash_with_digest(Sha3_224::new(), &mut input)),
-        "sha3-256" => Some(hash_with_digest(Sha3_256::new(), &mut input)),
-        "sha3-384" => Some(hash_with_digest(Sha3_384::new(), &mut input)),
-        "sha3-512" => Some(hash_with_digest(Sha3_512::new(), &mut input)),
-        "blake2b-512" => Some(hash_with_digest(Blake2b512::new(), &mut input)),
-        "blake2s-256" => Some(hash_with_digest(Blake2s256::new(), &mut input)),
-        "whirlpool" => Some(hash_with_digest(Whirlpool::new(), &mut input)),
-        _ => None,
+    if digests.is_empty() {
+        return;
     }
-}
 
-/// This function is responsible for calculating the file hash with a specified algorithm.
-/// It is generic over the hasher type, so each call site monomorphizes it to a single
-/// concrete algorithm (this is what lets the dispatch match in `hash_file` compile).
-///
-/// # Arguments
-///
-/// * `hasher` - The hasher to use, it must implement the Digest trait.
-/// * `file` - The file positioned at the beginning of the file to hash.
-///
-/// # Returns
-///
-/// The file hash as a hexadecimal string.
-///
-fn hash_with_digest<D: Digest>(mut hasher: D, file: &mut File) -> String {
+    // Single pass: read the file once, feed every hasher with the same chunk.
     let mut buffer: [u8; 8192] = [0; 8192];
-    while let Ok(count) = file.read(&mut buffer) {
-        if count == 0 {
-            break;
+    loop {
+        match input.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(count) => {
+                for hasher in digests.iter_mut() {
+                    hasher.update(&buffer[..count]);
+                }
+            }
         }
-        
-        hasher.update(&buffer[..count]);
     }
 
-    hex::encode(hasher.finalize())
+    // Finalize each hasher into its own output buffer (sized from output_size()).
+    let mut outputs: Vec<Vec<u8>> = Vec::with_capacity(digests.len());
+    for hasher in digests.iter_mut() {
+        let mut out: Vec<u8> = vec![0; hasher.output_size()];
+        hasher.finalize_into_reset(&mut out).expect("output buffer is sized to output_size()");
+        outputs.push(out);
+    }
+
+    for (algorithm, output) in hash_algorithms.iter().zip(outputs) {
+        let checksum: String = hex::encode(output);
+        file.update_checksum(algorithm, checksum);
+    }
 }
 
 /// This function sends the invalid chars for windows platforms.
@@ -392,5 +381,44 @@ mod tests {
         assert_eq!(virtual_files.len(), 1);
         assert!(virtual_files[0].name.contains('\u{fffd}'));
         assert_eq!(virtual_files[0].full_path, non_utf8_path.to_string_lossy());
+    }
+
+    #[test]
+    fn test_manage_hash_single_pass_matches_known_checksums() {
+        // The single-pass multi-hasher must produce the same checksums as the
+        // reference implementation of each algorithm for the same content.
+        let root: PathBuf = std::env::temp_dir().join(format!("deepfinder_test_multihash_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("unable to create temp directory");
+        fs::write(root.join("content.bin"), b"The quick brown fox jumps over the lazy dog").expect("unable to write");
+
+        let mut file = VirtualFile {
+            name: "content.bin".to_string(),
+            size: 43,
+            full_path: root.join("content.bin").to_string_lossy().into_owned(),
+            checksums: None,
+        };
+
+        manage_hash(&mut file, &["md5".to_string(), "sha256".to_string(), "sha3-256".to_string()]);
+
+        let checksums: HashMap<String, String> = file.checksums.expect("checksums should be set");
+        // Reference values: md5 and sha256 of "The quick brown fox jumps over the lazy dog"
+        // (verified against coreutils md5sum/sha256sum).
+        assert_eq!(checksums.get("md5").map(String::as_str), Some("9e107d9d372bb6826bd81d3542a419d6"));
+        assert_eq!(checksums.get("sha256").map(String::as_str), Some("d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592"));
+        assert_eq!(checksums.len(), 3, "every requested algorithm must produce a checksum");
+        assert!(checksums.contains_key("sha3-256"), "sha3-256 must be computed too");
+
+        // Unsupported algorithm names must be ignored gracefully.
+        let mut file2 = VirtualFile {
+            name: "content.bin".to_string(),
+            size: 43,
+            full_path: root.join("content.bin").to_string_lossy().into_owned(),
+            checksums: None,
+        };
+        manage_hash(&mut file2, &["not-a-real-algo".to_string()]);
+        assert!(file2.checksums.is_none());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
