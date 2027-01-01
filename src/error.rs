@@ -11,6 +11,7 @@ pub enum DeepFinderError {
 pub enum ArgError {
     NoPathSpecified,
     SyntaxError,
+    NameAndHashConflict,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -42,6 +43,7 @@ impl fmt::Display for ArgError {
         match self {
             Self::NoPathSpecified => write!(f, "Error: no path specified.\nUsage: deefinder <path> [options]\nTry 'deefinder --help' for more information."),
             Self::SyntaxError => write!(f, "Error: syntax error, please check the command line arguments.\nUsage: deefinder <path> [options]\nTry 'deefinder --help' for more information."),
+            Self::NameAndHashConflict => write!(f, "Error: -n/--name and -a/--hash-algorithm are mutually exclusive.\nSearch by name or by content, not both.\nUsage: deefinder <path> [options]\nTry 'deefinder --help' for more information."),
         }
     }
 }

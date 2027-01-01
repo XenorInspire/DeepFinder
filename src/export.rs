@@ -8,18 +8,23 @@ use crate::{
 // External crates.
 use csv::WriterBuilder;
 use serde::Serialize;
-use std::{collections::{HashMap, HashSet}, fs};
+use std::fs;
 
 /// This struct is used to serialize (except for CSV format) the DuplicateFile struct without checkums.
 /// The "checksums" fields is None if `include_hashes` is false or if there isn't any checksum.
 ///
+/// `paths` and `checksums` are emitted as sorted arrays (not hash-map objects) so that
+/// the serialized output is byte-for-byte deterministic across runs: HashSet/HashMap
+/// iteration order is not stable, which made two runs over the same tree produce
+/// different reports.
+///
 #[derive(Serialize)]
 struct DuplicateFileSerialized<'a> {
     pub index: usize,
-    pub paths: &'a HashSet<String>,
+    pub paths: Vec<&'a str>,
     pub name: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub checksums: Option<&'a HashMap<String, String>>,
+    pub checksums: Option<Vec<(&'a str, &'a str)>>,
     pub size: u64,
 }
 
@@ -61,11 +66,16 @@ fn simple_display(duplicates: &[DuplicateFile], include_hashes: bool) {
     println!("{} duplicate files found:", duplicates.len());
     for duplicate in duplicates {
         println!("Duplicate file found: {}", duplicate.name);
-        duplicate.paths.iter().for_each(|path| println!(" - {path}"));
-        
+        // Sorted for a deterministic, diffable output (HashSet/HashMap order is not stable).
+        let mut sorted_paths: Vec<&str> = duplicate.paths.iter().map(String::as_str).collect();
+        sorted_paths.sort();
+        sorted_paths.into_iter().for_each(|path| println!(" - {path}"));
+
         println!("Occurrences: {}", duplicate.paths.len());
         if include_hashes && let Some(checksums) = &duplicate.checksums {
-            for c in checksums { println!("Checksum ({0}) : {1}", c.0, c.1); }
+            let mut entries: Vec<(&str, &str)> = checksums.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            entries.sort();
+            for (algo, checksum) in entries { println!("Checksum ({algo}) : {checksum}"); }
         }
         println!();
     }
@@ -84,11 +94,22 @@ fn simple_display(duplicates: &[DuplicateFile], include_hashes: bool) {
 ///
 fn json_display(duplicates: &[DuplicateFile], path: Option<&str>, include_hashes: bool) -> Result<(), DeepFinderError> {
     let json_values: Vec<DuplicateFileSerialized> = duplicates.iter().enumerate().map(|(idx, d)| {
+        let mut paths: Vec<&str> = d.paths.iter().map(String::as_str).collect();
+        paths.sort();
+        let checksums: Option<Vec<(&str, &str)>> = if include_hashes {
+            d.checksums.as_ref().map(|map| {
+                let mut entries: Vec<(&str, &str)> = map.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                entries.sort();
+                entries
+            })
+        } else {
+            None
+        };
         DuplicateFileSerialized {
             index: idx + 1,
-            paths: &d.paths,
+            paths,
             name: &d.name,
-            checksums: if include_hashes { d.checksums.as_ref() } else { None },
+            checksums,
             size: d.size,
         }
     }).collect();
@@ -129,11 +150,20 @@ fn csv_display(duplicates: &[DuplicateFile], path: Option<&str>, include_hashes:
         .map_err(|e| DeepFinderError::SystemError(SystemError::UnableToSerialize("csv".to_string(), e.to_string())))?;
 
     for (idx, file) in duplicates.iter().enumerate() {
+        // Sort the paths so the CSV output is deterministic across runs
+        // (HashSet iteration order is not stable).
+        let mut sorted_paths: Vec<&str> = file.paths.iter().map(String::as_str).collect();
+        sorted_paths.sort();
+        let paths_str: String = sorted_paths.join("\n");
+
         if include_hashes {
             let checksums_str: String =  file.checksums.as_ref().map_or_else(
                 || "N/A".to_string(),
                 |checksums| {
-                    checksums.iter()
+                    let mut entries: Vec<(&str, &str)> = checksums.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                    entries.sort();
+                    entries
+                        .into_iter()
                         .map(|(algo, checksum)| format!("{}:{}", algo, checksum))
                         .collect::<Vec<_>>()
                         .join("\n")
@@ -144,7 +174,7 @@ fn csv_display(duplicates: &[DuplicateFile], path: Option<&str>, include_hashes:
                 [
                     &(idx + 1).to_string(),
                     &file.name,
-                    &file.paths.iter().cloned().collect::<Vec<String>>().join("\n"),
+                    &paths_str,
                     &file.paths.len().to_string(),
                     &file.size.to_string(),
                     &checksums_str,
@@ -155,7 +185,7 @@ fn csv_display(duplicates: &[DuplicateFile], path: Option<&str>, include_hashes:
                 [   
                     &(idx + 1).to_string(),
                     &file.name,
-                    &file.paths.iter().cloned().collect::<Vec<String>>().join("\n"),
+                    &paths_str,
                     &file.paths.len().to_string(),
                     &file.size.to_string(),
                 ]
@@ -164,8 +194,13 @@ fn csv_display(duplicates: &[DuplicateFile], path: Option<&str>, include_hashes:
         
     }
     
-    let csv_data: String = String::from_utf8(wtr.into_inner().unwrap_or_default())
-        .map_err(|e| DeepFinderError::SystemError(SystemError::UnableToSerialize("csv".to_string(), e.to_string())))?;
+    let csv_data: String = match wtr.into_inner() {
+        Ok(buffer) => String::from_utf8(buffer)
+            .map_err(|e| DeepFinderError::SystemError(SystemError::UnableToSerialize("csv".to_string(), e.to_string())))?,
+        // Flush errors (full disk, broken pipe, ...) must NOT be swallowed:
+        // previously `unwrap_or_default()` silently produced an empty CSV.
+        Err(e) => return Err(DeepFinderError::SystemError(SystemError::UnableToSerialize("csv".to_string(), e.to_string()))),
+    };
 
     if let Some(file_path) = path {
         fs::write(file_path, csv_data)
@@ -197,11 +232,22 @@ fn xml_display(duplicates: &[DuplicateFile], path: Option<&str>, include_hashes:
     }
 
     let xml_values: Vec<DuplicateFileSerialized> = duplicates.iter().enumerate().map(|(idx, d)| {
+        let mut paths: Vec<&str> = d.paths.iter().map(String::as_str).collect();
+        paths.sort();
+        let checksums: Option<Vec<(&str, &str)>> = if include_hashes {
+            d.checksums.as_ref().map(|map| {
+                let mut entries: Vec<(&str, &str)> = map.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                entries.sort();
+                entries
+            })
+        } else {
+            None
+        };
         DuplicateFileSerialized {
             index: idx + 1,
-            paths: &d.paths,
+            paths,
             name: &d.name,
-            checksums: if include_hashes { d.checksums.as_ref() } else { None },
+            checksums,
             size: d.size,
         }
     }).collect();
