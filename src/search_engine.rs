@@ -15,7 +15,7 @@ use std::{
     mem::take,
     path::{Path, PathBuf},
     sync::Arc,
-    thread::{self, JoinHandle},
+    thread::{self, JoinHandle, available_parallelism},
     vec::IntoIter,
 };
 
@@ -149,12 +149,15 @@ fn hash_handler(hash_algorithms: &[String], virtual_files: &mut Vec<VirtualFile>
     }
 
     let file_count: usize = virtual_files.len();
-    let worker_count: usize = num_cpus::get().min(file_count);
+    let worker_count: usize = available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(file_count);
+    
     let chunk_size: usize = file_count.div_ceil(worker_count);
     let hash_algorithms: Arc<Vec<String>> = Arc::new(hash_algorithms.to_vec());
     let mut threads: Vec<JoinHandle<Vec<VirtualFile>>> = Vec::new();
     let mut files: IntoIter<VirtualFile> = take(virtual_files).into_iter();
-
+    
     loop {
         let mut chunk_files: Vec<VirtualFile> = files.by_ref().take(chunk_size).collect();
         if chunk_files.is_empty() {
